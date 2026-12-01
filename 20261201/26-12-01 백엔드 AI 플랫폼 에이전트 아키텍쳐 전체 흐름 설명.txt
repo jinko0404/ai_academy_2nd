@@ -1,0 +1,89 @@
+백엔드 AI 플랫폼 에이전트 아키텍쳐 전체 흐름 설명
+
+1. 사용자가 질문과 함께 요청을 보낸다.
+	- FrontEnd 단에서 HTTP 요청을 생성하여 FastAPI 서버에 전송한다.
+	- FastAPI는 요청의 URL과 Method를 확인하고 담당 Router에 전달한다.
+	- FastAPI의 역할은 사용자의 요청을 받아 검증하고 적절한 Service로 연결하는 것이다.
+	- 이후 Pydantic으로 입력값이 올바른지 검사한다.
+		- 검증 실패 시 422 반환
+		- 검증 통과 시 2번 절차로 이동
+
+1-1. FastAPI > Runtime
+	- 입력 검증 통과 시 Runtime에 접근한다.
+	- Runtime은 질문이 거쳐 가는 검색 단계가 아닌 AI 서비스 실행에 필요한 객체들을 생성하고 연결하고 재사용하는 관리 영역이다.
+
+3. FastAPI > Agent 제어
+	- Agent 제어단에서 질문을 처리할 Agent 실행 구조를 준비한다.
+	- 요청에 필요한 Tool들과 실행범위, 호출제한 등이 설정된다.
+
+4. Agent 제어 > Agent Model
+	- 사용자의 질문과 사용가능한 Tool 정보를 LLM에 전달
+	- LLM은 질문을 분석하고 어떤 Tool이 필요한지 판단한다.
+	- 이 시점은 Tool실행을 요청한 것일 뿐 직접 DB나 CPU작업은 수행되지 않는다.
+
+5. Agent Model > Agent 제어
+	- Agent 제어 영역에서 LLM의 Tool 호출 요청을 전달받고 서버는 Tool의 입력값과 실행조건을 검사한다.
+	- 검증을 통과한 요청만 실제 Tool 실행으로 연결된다.
+6. Agent 제어 > Tool Layer(RAG Tool, SQL Tool)
+	- 관리하고 있는 Tool 중에서 필요한 기능을 실행한다.
+		A. RAG Tool이 선택된 경우
+			1) RAG Tool > RagService
+				- 툴이 RagService의 공통 RAG 기능을 호출한다.
+				- RagService는 검색, 생성 과정을 수행할 수 있도록 RAG 구성요소들을 연결한다.
+			2) RagService > GPU E5
+				- E5 emvedding 모델이 사용자의 검색 질문을 384차원 Vector로 변환
+				- DB에 저장된 문서 Vector와 비교할 수 있게 만든다.
+			3) GPU E5 > Retriever > Repository / 기존 Index
+				- Retriever를 통해 PostSQL의 기존 Overvoew Vector와 비교하고, pgvector를 이용해 후보를 가져온다.
+				- 그림의 기존 Index는 이전에 준비해 둔 보고서의 검색용 Vector 데이터 영역을 의미한다.
+			4) Retriever > Document
+				- 검색 결과를 LangChain Document 형식(page_content[본문] + metadata[부가정보])으로 정리한다.
+			4-1) Document > Reranker
+				- Reranker를 통해 검색된 후보들의 관련성을 다시 평가하여 순서 조정
+				- 이미 검색된 후보 중에서 순위를 조정하는 과정이다.
+			5) Retriever or Reranker > Context 구성
+				- 정리된 후보 문서 중에서 LLM에 실제로 보낼 문서를 추리는 과정이다.
+				- Context에는 선택된 문서 본문과 Source ID가 포함되어있다.
+				- Context에 실제로 들어간 출처만 이후 Citation 검사의 허용 대상이 된다.
+			6) Context구성 > Rag prompt
+				- 검색된 근거와 사용자 질문을 Prompt로 조합한다.
+				- System Message에는 답변 규칙을 넣고, Human(User) Message에는 질문과 근거 내용을 넣는다.
+			7) Rag prompt > Chat Model
+				- LangChain으로 구성한 Chain을 실행하며 외부 LLM에 답변 생성을 요청한다.
+				- 이때의 Chat Model은 RAG 답변 생성용이고 앞에서 Tool을 선택한 Agent Model과 따로 구분되니 이 점 주의하면된다.
+			8) Chat Model > Rag Citation
+				- 생성된 답변의 JSON 구조와 Source ID를 검사한다.
+				- 실제 Context에 없는 보고서를 출처로 만들어냈다면 정상 응답으로 통과시키지 않는다.
+				- 해당 과정까지 완료되면 검증된 RAG 결과가 Tool의 실행 결과로 반환된다.
+		B. SQL Tool이 선택되는 경우
+			1) SQL Tool > Repository
+				- DB 업무를 수행하도록 Repository에 필요한 값을 전달한다.
+				- Repository에는 업무에 필요한 DB 작업을 수행하는 데이터 접근 기능이 들어있다.
+			2) Repository > PostgreSQL
+				- Repository에서 개발자가 미리 작성해 놓은 SQL문을 실행하여 DB에 접근한다.
+			3) PostgreSQL > Repository > SQL Tool
+				- PostgreSQL에서 작업한 결과 값을 반환한다.
+				- Repository는 DB 결과를 Python 데이터로 가져와 SQL Tool로 반환한다.
+				- SQL Tool은 이 데이터를 자신의 출력 계약에 맞는 결과로 정리한다.
+				- 해당 과정까지 완료되면 정리된 결과가 Tool의 실행 결과로 반환된다.
+
+7. Tool 실행 결과 > Agent 제어
+	- 결과를 받으면 LangChain으로 구성한 ToolMessage로 Agent 대화에 추가한다.
+	- 서버는 검증된 실행 결과를 Ledger에도 기록한다. 즉, LLM의 Tool 호출 요청과 실제 결과가 대응되는지 증거를 남긴다.
+
+8. Agent 제어 > Agent Model 재호출
+	- Tool의 결과를 확인하고, 필요한 정보가 충분하다면 최종 답변을 제안하고, 추가 작업 필요시 다시 4번과정으로 돌아간다.
+
+9. Agent Model > Agent Validation
+	- 요청한 Tool들의 실제 실행여부, Ledger와 ToolMessage의 실행 증거 일치 여부 등등을 검사한다.
+	- 모델의 완료 판정과 서버의 완료 판정은 별개의 문제다.
+
+10. Agent Validation > FastAPI
+	- 검증 결과에 따라 서버가 최종 응답을 구성한다.
+	- 응답에는 답변 뿐 아니라 RAG 출처, SQL Tool 결과, 실행 기록, 검증 상태 등등이 포함될 수 있다.
+
+11. Fast API > 사용자
+	- 최종 JSON 응답이 HTTP Response로 전달된다.
+	- 프론트엔드단에서 답변과 출처, 필요한 결과들을 사용자에게 보여준다.
+
+
